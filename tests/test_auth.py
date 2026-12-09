@@ -1,0 +1,195 @@
+import pytest
+
+from tests.helpers import auth_headers, login_user, register_user
+
+
+def test_register_user(client):
+    response = client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "sam",
+            "email": "sam@example.com",
+            "password": "Secret123!",
+        },
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+    assert data["username"] == "sam"
+    assert data["email"] == "sam@example.com"
+    assert "hashed_password" not in data
+
+
+def test_register_user_rejects_duplicate_username_or_email(client):
+    register_user(client, username="sam", email="sam@example.com")
+
+    response = client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "sam",
+            "email": "sam@example.com",
+            "password": "Secret123!",
+        },
+    )
+
+    assert response.status_code == 409
+
+
+def test_login_user(client):
+    register_user(client, username="sam", email="sam@example.com")
+
+    response = client.post(
+        "/api/v1/auth/login",
+        data={"username": "sam", "password": "Secret123!"},
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+    assert "access_token" in data
+    assert "refresh_token" in data
+    assert data["token_type"] == "Bearer"
+
+
+def test_login_user_invalid_credentials(client):
+    register_user(client, username="sam", email="sam@example.com")
+
+    response = client.post(
+        "/api/v1/auth/login",
+        data={"username": "sam", "password": "wrong-password"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_get_me_with_token(client):
+    register_user(client, username="sam", email="sam@example.com")
+    tokens = login_user(client, username="sam")
+
+    response = client.get(
+        "/api/v1/auth/users/me",
+        headers=auth_headers(tokens["access_token"]),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["username"] == "sam"
+    assert "hashed_password" not in response.json()
+
+
+def test_get_me_without_token(client):
+    response = client.get("/api/v1/auth/users/me")
+
+    assert response.status_code == 401
+
+
+def test_refresh_rotates_refresh_token_and_revokes_old_one(client):
+    register_user(client, username="sam", email="sam@example.com")
+    tokens = login_user(client, username="sam")
+
+    refresh_response = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+    old_refresh_response = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+
+    assert refresh_response.status_code == 200
+    assert refresh_response.json()["refresh_token"] != tokens["refresh_token"]
+    assert old_refresh_response.status_code == 401
+
+
+def test_logout_revokes_refresh_token(client):
+    register_user(client, username="sam", email="sam@example.com")
+    tokens = login_user(client, username="sam")
+
+    logout_response = client.post(
+        "/api/v1/auth/logout",
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+    refresh_response = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+
+    assert logout_response.status_code == 200
+    assert logout_response.json() == {"message": "Logged out"}
+    assert refresh_response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "password",
+    [
+        "Sh0rt!a",  # too short
+        "secret123!",  # no uppercase letter
+        "SECRET123!",  # no lowercase letter
+        "Secretabc!",  # no digit
+        "Secret1234",  # no special character
+        "Secret123!" * 10,  # more than 72 bytes
+    ],
+)
+def test_register_user_rejects_weak_password(client, password):
+    response = client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "sam",
+            "email": "sam@example.com",
+            "password": password,
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_refresh_token_reuse_revokes_token_family(client):
+    register_user(client, username="sam", email="sam@example.com")
+    tokens = login_user(client, username="sam")
+
+    rotated_response = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+    reuse_response = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+    after_reuse_response = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": rotated_response.json()["refresh_token"]},
+    )
+
+    assert rotated_response.status_code == 200
+    assert reuse_response.status_code == 401
+    assert after_reuse_response.status_code == 401
+
+
+def test_family_revoke_keeps_other_login_sessions(client):
+    register_user(client, username="sam", email="sam@example.com")
+    first_tokens = login_user(client, username="sam")
+    second_tokens = login_user(client, username="sam")
+
+    first_rotated = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": first_tokens["refresh_token"]},
+    )
+    assert first_rotated.status_code == 200
+
+    reuse_response = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": first_tokens["refresh_token"]},
+    )
+    family_revoked = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": first_rotated.json()["refresh_token"]},
+    )
+    second_refresh = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": second_tokens["refresh_token"]},
+    )
+
+    assert reuse_response.status_code == 401
+    assert family_revoked.status_code == 401
+    assert second_refresh.status_code == 200
+    assert "access_token" in second_refresh.json()

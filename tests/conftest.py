@@ -1,0 +1,142 @@
+import os
+
+import pytest
+from dotenv import load_dotenv
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import Session
+
+import app.models  # noqa: F401
+from app.db.session import Base, get_db
+from app.main import app as fastapi_app
+
+load_dotenv()
+
+
+def require_env(name: str) -> str:
+    value = os.getenv(name)
+    if not value:
+        raise ValueError(f"{name} is not set")
+    return value
+
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+TEST_DATABASE_URL = require_env("TEST_DATABASE_URL")
+
+
+def validate_test_database_url() -> None:
+    test_url = make_url(TEST_DATABASE_URL)
+
+    if DATABASE_URL:
+        main_url = make_url(DATABASE_URL)
+        if (
+            test_url.drivername == main_url.drivername
+            and test_url.username == main_url.username
+            and test_url.host == main_url.host
+            and test_url.port == main_url.port
+            and test_url.database == main_url.database
+        ):
+            raise RuntimeError(
+                "TEST_DATABASE_URL points to the main database. "
+                "Refusing to run destructive test setup."
+            )
+
+    if not test_url.database or "test" not in test_url.database.lower():
+        raise RuntimeError(
+            "TEST_DATABASE_URL must point to a dedicated test database "
+            "(database name should contain 'test')."
+        )
+
+
+validate_test_database_url()
+
+
+def ensure_test_database() -> None:
+    test_url = make_url(TEST_DATABASE_URL)
+    database = test_url.database
+    # validate_test_database_url() already guarantees a database name.
+    if test_url.get_backend_name() != "postgresql" or not database:
+        return
+
+    admin_engine = create_engine(
+        test_url.set(database="postgres"),
+        isolation_level="AUTOCOMMIT",
+    )
+    try:
+        with admin_engine.connect() as connection:
+            exists = connection.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :name"),
+                {"name": database},
+            ).scalar()
+            if not exists:
+                preparer = connection.dialect.identifier_preparer
+                database_name = preparer.quote(database)
+                connection.execute(text(f"CREATE DATABASE {database_name}"))
+    finally:
+        admin_engine.dispose()
+
+
+engine_options = {}
+if make_url(TEST_DATABASE_URL).get_backend_name() == "sqlite":
+    engine_options["connect_args"] = {"check_same_thread": False}
+
+engine = create_engine(TEST_DATABASE_URL, echo=False, **engine_options)
+
+
+@pytest.fixture(scope="session")
+def test_engine():
+    ensure_test_database()
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    yield engine
+    Base.metadata.drop_all(bind=engine)
+    engine.dispose()
+
+
+@pytest.fixture(scope="function")
+def db_session(test_engine):
+    session = Session(
+        bind=test_engine,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+
+    yield session
+
+    session.close()
+
+    with test_engine.begin() as connection:
+        for table in reversed(Base.metadata.sorted_tables):
+            connection.execute(table.delete())
+
+
+@pytest.fixture(scope="function")
+def client(db_session: Session):
+    def override_get_db():
+        yield db_session
+
+    fastapi_app.dependency_overrides[get_db] = override_get_db
+
+    with TestClient(fastapi_app) as test_client:
+        yield test_client
+
+    fastapi_app.dependency_overrides.clear()
+
+
+# PyArch redis integration: in-memory cache
+@pytest.fixture(autouse=True)
+def fake_cache():
+    import fakeredis
+
+    from app.core.config import settings
+    from app.infra.redis.cache import RedisCache, get_cache
+
+    cache = RedisCache(
+        fakeredis.FakeRedis(decode_responses=True),
+        key_prefix=settings.redis.key_prefix,
+        default_ttl_seconds=settings.redis.ttl_seconds,
+    )
+    fastapi_app.dependency_overrides[get_cache] = lambda: cache
+    yield cache
+    fastapi_app.dependency_overrides.pop(get_cache, None)

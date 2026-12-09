@@ -1,0 +1,20 @@
+schema_version = 1
+pyarch_version = "0.4.1"
+
+[project]
+name = "gen-test"
+architecture = "layered"
+
+[database]
+engine = "postgres"
+access = "sync"
+
+[paths]
+application = "app"
+tests = "tests"
+migrations = "alembic"
+
+[state]
+modules = ["book", "order"]
+integrations = ["auth", "redis"]
+cached_modules = ["book"]

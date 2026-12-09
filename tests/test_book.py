@@ -1,0 +1,74 @@
+from app.infra.redis.cache import cache_key
+
+MODULE_PATH = "/api/v1/books/"
+
+
+def create_book(
+    client,
+    title: str = "Build API",
+    description: str | None = "Generated module smoke test",
+) -> dict:
+    response = client.post(
+        MODULE_PATH,
+        json={"title": title, "description": description},
+    )
+    assert response.status_code == 201, response.json()
+    return response.json()
+
+
+def test_book_crud(client):
+    created = create_book(client)
+
+    get_response = client.get(f"{MODULE_PATH}{created['id']}")
+    patch_response = client.patch(
+        f"{MODULE_PATH}{created['id']}",
+        json={"title": "Ship API"},
+    )
+    patched_get_response = client.get(f"{MODULE_PATH}{created['id']}")
+    delete_response = client.delete(f"{MODULE_PATH}{created['id']}")
+    missing_response = client.get(f"{MODULE_PATH}{created['id']}")
+
+    assert get_response.status_code == 200
+    assert get_response.json()["id"] == created["id"]
+    assert patch_response.status_code == 200
+    assert patch_response.json()["title"] == "Ship API"
+    assert patched_get_response.status_code == 200
+    assert patched_get_response.json()["title"] == "Ship API"
+    assert delete_response.status_code == 204
+    assert missing_response.status_code == 404
+
+
+def test_books_list_supports_pagination(client):
+    _first = create_book(client, title="First item")
+    second = create_book(client, title="Second item")
+
+    response = client.get(f"{MODULE_PATH}?limit=1&offset=1")
+
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()] == [second["id"]]
+
+
+def test_book_patch_rejects_null_title(client):
+    created = create_book(client)
+
+    response = client.patch(f"{MODULE_PATH}{created['id']}", json={"title": None})
+
+    assert response.status_code == 422
+
+
+def test_book_get_is_cached(client, fake_cache):
+    created = create_book(client)
+    key = cache_key("book", created["id"])
+
+    get_response = client.get(f"{MODULE_PATH}{created['id']}")
+
+    assert get_response.status_code == 200
+    assert fake_cache.get(key) is not None
+
+    patch_response = client.patch(
+        f"{MODULE_PATH}{created['id']}",
+        json={"title": "Ship API"},
+    )
+
+    assert patch_response.status_code == 200
+    assert fake_cache.get(key) is None
